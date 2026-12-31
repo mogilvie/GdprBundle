@@ -4,76 +4,60 @@ namespace SpecShaper\GdprBundle\Subscribers;
 
 use Doctrine\Common\Annotations\Reader;
 use Doctrine\Common\EventSubscriber;
-use Doctrine\Common\Util\ClassUtils;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Event\PostFlushEventArgs;
 use Doctrine\ORM\Events;
+use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\Column;
 use Doctrine\Persistence\Event\LifecycleEventArgs;
+use Doctrine\Persistence\Proxy;
 use SpecShaper\EncryptBundle\Encryptors\EncryptorInterface;
-use SpecShaper\GdprBundle\Exception\GdprException;
 use SpecShaper\GdprBundle\Model\PersonalData;
 use SpecShaper\GdprBundle\Types\PersonalDataType;
-use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use SpecShaper\GdprBundle\Utils\ValueExtractor;
+use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 
 /**
- * Doctrine event subscriber which encrypt/decrypt entities.
+ * Applies the mapped encryption policy to database writes and exposes plaintext on managed entities.
  */
 class GdprSubscriber implements EventSubscriber
 {
-    /**
-     * Encryptor interface namespace.
-     */
     public const ENCRYPTOR_INTERFACE_NS = EncryptorInterface::class;
 
     /**
-     * Register to avoid multi decode operations for one entity.
+     * Stored and plaintext values from the last load or successful flush, keyed by entity and field.
+     *
+     * @var \WeakMap<object, array<string, array{stored: ?string, plain: ?string, data: PersonalData}>>
      */
-    private array $decodedRegistry = [];
+    private \WeakMap $loadedValues;
 
     /**
-     * An array of decoded values populated during the onLoad event.
-     * Used to compare any resubmitted values during onFlush event.
-     * If the flushed unencoded value is the same as in the array then there is no change
-     * to the value and the entity field update is removed from the Unit of Work change set.
-     */
-    private array $decodedValues = [];
-
-    /**
-     * An array of entity parameters where the loaded attributes do not match the entity persisted attributes.
-     */
-    private array $annotationsFieldChanged = [];
-
-    /**
-     * Caches information on an entity's PersonalData fields in an array keyed on
-     * the entity's class name. The value will be a list of Reflected fields that are encrypted.
+     * Doctrine options for each personal data field, keyed by entity class and field.
+     *
+     * @var array<class-string, array<string, array<string, mixed>>>
      */
     protected array $personalDataFieldCache = [];
 
     /**
-     * Before flushing the objects out to the database, we modify their data value to the
-     * encrypted value. Since we want the data to remain decrypted on the entity after a flush,
-     * we have to write the decrypted value back to the entity.
+     * Managed and database copies of each field to reconcile after the flush, grouped by entity manager.
+     *
+     * @var \WeakMap<EntityManagerInterface, list<array{object, ClassMetadata, string, ?PersonalData, ?PersonalData}>>
      */
-    private array $postFlushDecryptQueue = [];
-
+    private \WeakMap $pendingWrites;
     private ValueExtractor $valueExtractor;
-
-    /**
-     * If encryption is disabled in the app parameters.
-     */
     private bool $isDisabled;
 
     public function __construct(
-        protected Reader $annReader,
+        protected ?Reader $annReader,
         protected EncryptorInterface $encryptor,
         protected EventDispatcherInterface $dispatcher,
-        bool $isDisabled)
-    {
+        bool $isDisabled
+    ) {
         $this->isDisabled = $isDisabled;
         $this->valueExtractor = new ValueExtractor();
+        $this->loadedValues = new \WeakMap();
+        $this->pendingWrites = new \WeakMap();
     }
 
     public function getEncryptor(): EncryptorInterface
@@ -82,10 +66,7 @@ class GdprSubscriber implements EventSubscriber
     }
 
     /**
-     * Set Is Disabled.
-     *
-     * Used to programmatically disable encryption on flush operations.
-     * Decryption still occurs if values have the <ENC> suffix.
+     * Disable or enable encryption of new values during flush. Existing ciphertext is still decrypted on load.
      */
     public function setIsDisabled(?bool $isDisabled = true): GdprSubscriber
     {
@@ -95,441 +76,210 @@ class GdprSubscriber implements EventSubscriber
     }
 
     /**
-     * Realization of EventSubscriber interface method.
-     *
-     * @return array Return all events which this subscriber is listening
+     * @return list<string> Doctrine lifecycle events handled by this subscriber
      */
     public function getSubscribedEvents(): array
     {
-        return [
-            Events::postLoad,
-            Events::onFlush,
-            Events::postFlush,
-        ];
+        return [Events::postLoad, Events::onFlush, Events::postFlush];
     }
 
     /**
-     * After we have persisted the entities, we want to have the
-     * decrypted information available once more.
+     * Prepare personal data in the change sets for scheduled inserts and updates.
      */
-    public function postFlush(PostFlushEventArgs $args)
-    {
-        $unitOfWork = $args->getObjectManager()->getUnitOfWork();
-
-        // Step through the cache of entity classes that were encrypted during onFlush
-        foreach ($this->postFlushDecryptQueue as $class => $entities) {
-            // Step through each specific entity.
-            foreach ($entities as $entityId => $entity) {
-                // Step through the entity fields and get the unencrypted value.
-                foreach ($entity as $fieldName => $unencryptedValue) {
-                    // Strip procy
-                    // Get current entity representation from the UoW identify map.
-                    $entity = $unitOfWork->getIdentityMap()[$class][$entityId];
-
-//                    // Create a reflection and get the personal data object.
-//                    $reflection = new \ReflectionObject($entity);
-
-                    $personalDataObject = $this->valueExtractor->extractValue($entity, $fieldName);
-//                    $personalDataObject = $reflection->getProperty($fieldName)->getValue($entity);
-
-                    // Overwrite the encrypted value with the unencrypted value cached during onFlush.
-                    if($personalDataObject instanceof PersonalData){
-                        $personalDataObject->setData($unencryptedValue);
-                    }
-
-                    // Update the unit of work.
-                    $unitOfWork->setOriginalEntityProperty(spl_object_id($entity), $fieldName, $personalDataObject);
-                }
-            }
-        }
-
-        // Clear the queue once all encrypted values are decrypted again.
-        $this->postFlushDecryptQueue = [];
-    }
-
-    public function onFlush(OnFlushEventArgs $args)
+    public function onFlush(OnFlushEventArgs $args): void
     {
         $em = $args->getObjectManager();
-
         $unitOfWork = $em->getUnitOfWork();
-
-        $this->postFlushDecryptQueue = [];
+        $writes = [];
+        unset($this->pendingWrites[$em]);
 
         foreach ($unitOfWork->getScheduledEntityInsertions() as $entity) {
-            // Note that the third parameter is set to true for new entity insertions.
-            $this->onInsert($entity, $em);
+            $this->prepareEntity($em, $entity, true, $writes);
         }
 
-        // The PersonalDataTransformer returns
         foreach ($unitOfWork->getScheduledEntityUpdates() as $entity) {
-            $this->onUpdate($entity, $em);
-            $className = ClassUtils::getClass($entity);
-            $unitOfWork->recomputeSingleEntityChangeSet($em->getClassMetadata($className), $entity);
+            $this->prepareEntity($em, $entity, false, $writes);
         }
+
+        $this->pendingWrites[$em] = $writes;
     }
 
     /**
-     * Newly inserted entities do not have PersonalData objects do not have fully populated fields.
+     * Apply the mapped encryption setting, falling back to the object's flag.
      *
-     * For new entities we need to encrypt values if required, and populate the PersonalData fields from the annotation
-     * reader.
+     * Reuse stored ciphertext when the value is unchanged. Encrypt existing plaintext if the entity
+     * is scheduled for update and the field requires encryption. The form transformer returns a
+     * clone for changed values so Doctrine can schedule an update.
      *
-     * @return void
+     * @param list<array{object, ClassMetadata, string, ?PersonalData, ?PersonalData}> $writes
      */
-    private function onInsert(object $entity, EntityManagerInterface $em)
+    private function prepareEntity(EntityManagerInterface $em, object $entity, bool $insert, array &$writes): void
     {
-        // Get a reflection of the entity.
-//        $entityReflection = new \ReflectionObject($entity);
-
-        // Get the PersonalData fields in the entity class.
-        $personalDataFields = $this->getPersonalDataFields($em, $entity);
-
-        foreach ($personalDataFields as $fieldName => $personalDataProperties) {
-            // Get the PersonalData object, or create one.
-            $value = $this->valueExtractor->extractValue($entity, $fieldName);
-
-            if ($value instanceof PersonalData) {
-                // Encrypt the data for insertion.
-                $className = ClassUtils::getClass($entity);
-
-                $this->encryptData($className, spl_object_id($entity), $entity->getId(), $fieldName, $value);
-            }
-
-            $this->valueExtractor->setValue($entity, $fieldName, $value);
-        }
-    }
-
-    /**
-     * Updated entities which contain PersonalData objects have their fields populated and decrypted during the onLoad event.
-     *
-     * If an entity has been updated via a form and the PersonalDataType with PersonalDataTransformer, then the submitted PersonalData objects
-     * are clones of the onLoad objects, so are triggered for update with the unit of work.
-     *
-     * If an entity PersonalData field has had its data modified outside a PersonalDataType then we need to match
-     */
-    private function onUpdate(object $entity, EntityManagerInterface $em)
-    {
+        $metadata = $this->getMetadata($em, $entity);
         $unitOfWork = $em->getUnitOfWork();
+        $changes = &$unitOfWork->getEntityChangeSet($entity);
+        $loaded = $this->loadedValues[$entity] ?? [];
 
-        // Get classname
-        $className = ClassUtils::getClass($entity);
-
-        // Get the PersonalData fields in the entity class.
-        $personalDataFields = $this->getPersonalDataFields($em, $entity);
-
-        if (empty($personalDataFields)) {
-            return;
-        }
-
-        // For each of the personal data fields in the flushed entity.
-        foreach ($personalDataFields as $fieldName => $personalDataProperties) {
-            // Get the value flushed.
-            $flushedValue = $this->valueExtractor->extractValue($entity, $fieldName);
-
-            // Check if the flushed value is different from the onLoad event value.
-            $hasDataChanged = $this->hasDataChanged(spl_object_id($entity), $fieldName, $flushedValue);
-
-            $haveAnnotationsChanged = $this->haveAnnotationsChanged($className, $fieldName);
-
-            // If there is no change to the data or to the annotation options then remove the field from the changeset.
-            if (false === $hasDataChanged && false === $haveAnnotationsChanged) {
-                unset($unitOfWork->getEntityChangeSet($entity)[$fieldName]);
+        foreach ($this->getPersonalDataFields($metadata) as $field => $options) {
+            $mapping = $metadata->getFieldMapping($field);
+            if (isset($mapping[$insert ? 'notInsertable' : 'notUpdatable'])) {
                 continue;
             }
 
-            // Get the PersonalData object from cache, the entity, or create one.
-            $personalData = $this->getPersonalDataObject($fieldName, $entity);
-
-            if ($personalData instanceof PersonalData) {
-                // Encrypt the data for insertion. If the object data hasn't changed between onLoad and onFlush then return false.
-                $this->encryptData($className, spl_object_id($entity), $entity->getId(), $fieldName, $personalData);
-            }
-
-            $this->valueExtractor->setValue($entity, $fieldName, $personalData);
-        }
-    }
-
-    private function hasDataChanged(string $oid, string $fieldName, $data)
-    {
-        if (!$data instanceof PersonalData) {
-            return true;
-        }
-
-        $data = $data->getData();
-
-        if (!array_key_exists($oid, $this->decodedValues) || !array_key_exists($fieldName, $this->decodedValues[$oid])) {
-            return true;
-        }
-
-        $onLoadValue = $this->decodedValues[$oid][$fieldName]['decrypted'];
-
-        // If the unencrypted data in the Object is the same as the original data at from onLoad then reset with the original encryption.
-        if ($data === $onLoadValue) {
-            return false;
-        }
-
-        return true;
-    }
-
-    private function haveAnnotationsChanged($entityClassName, $fieldName)
-    {
-        if (!isset($this->annotationsFieldChanged[$entityClassName])) {
-            return false;
-        }
-
-        if (!isset($this->annotationsFieldChanged[$entityClassName][$fieldName])) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
-     * @return bool|PersonalData return false if there is no change to the unencrypted data
-     */
-    private function encryptData(string $className, string $oid, string $entityId, string $fieldName, PersonalData $personalData): bool|PersonalData
-    {
-        $onFlushDataValue = $personalData->getData();
-
-        // If the unencrypted data in the Object is the same as the original data at from onLoad then reset with the original encryption.
-        if (isset($this->decodedValues[$oid][$fieldName])) {
-            // Get the onLoad unencrypted value.
-            $decryptedValue = $this->decodedValues[$oid][$fieldName]['decrypted'];
-
-            // If the onFlush value is the same as the onLoad decrypted value
-            if ($onFlushDataValue === $decryptedValue) {
-                // Set the original encryption to the PersonalData object.
-                $personalData->setData($this->decodedValues[$oid][$fieldName]['original']);
-
-                // Store the decrypted value for the post flush decryption.
-                $this->addToPostFlushDecryptQueue($className, $entityId, $fieldName, $decryptedValue);
-
-                return $personalData;
-            }
-        }
-
-        // If the data is not supposed to be encrypted then return the PersonalData object
-        if (false === $personalData->isEncrypted) {
-            return $personalData;
-        }
-
-        // Otherwise, encrypt the new data, and update the object
-        $encrypted = $this->encryptor->encrypt($onFlushDataValue);
-
-        $personalData
-            ->setData($encrypted)
-            ->setUpdatedOn(new \DateTime('now'))
-        ;
-
-        $this->addToPostFlushDecryptQueue($className, $entityId, $fieldName, $onFlushDataValue);
-
-        return $personalData;
-    }
-
-    private function addToPostFlushDecryptQueue(string $className, string $entityId, string $fieldName, $decryptedValue)
-    {
-        if (!array_key_exists($className, $this->postFlushDecryptQueue)) {
-            $this->postFlushDecryptQueue[$className] = [];
-        }
-
-        if (!array_key_exists($entityId, $this->postFlushDecryptQueue)) {
-            $this->postFlushDecryptQueue[$className][$entityId] = [];
-        }
-
-        $this->postFlushDecryptQueue[$className][$entityId][$fieldName] = $decryptedValue;
-    }
-
-    /**
-     * Listen a postLoad lifecycle event.
-     * Decrypt any personal_data if it is encrytpted.
-     *
-     * @throws GdprException
-     */
-    public function postLoad(LifecycleEventArgs $args)
-    {
-        $this->loadEntity($args);
-    }
-
-    private function loadEntity(LifecycleEventArgs $args)
-    {
-        // Get the entity.
-        $entity = $args->getObject();
-        $om = $args->getObjectManager();
-        $unitOfWork = $om->getUnitOfWork();
-
-        // Get the entity reflection
-        $personalDataFields = $this->getPersonalDataFields($om, $entity);
-
-        // If there are no personal data reflection properties then do nothing.;
-        if (empty($personalDataFields)) {
-            return;
-        }
-
-        /*
-         * Step through each of the personal_data properties in the entity.
-         */
-        foreach ($personalDataFields as $entityField => $personalDataOptions) {
-            // We now have a PersonalData object.
-            $personalDataObject = $this->getPersonalDataObject($entityField, $entity);
-
-            if (null === $personalDataObject) {
-                continue;
-            }
-
-            // Get the original data value as loaded from the manager.
-            $originalData = $personalDataObject->getData();
-
-            // Decrypt that value.
-            $decryptedValue = $this->encryptor->decrypt($originalData);
-
-            // Cache the original and the decrypted values for later use.
-            $this->cacheDecodedValue(spl_object_id($entity), $entityField, $originalData, $decryptedValue);
-
-            // If the original and decrypted are different then set the decrypted value.
-            if ($originalData !== $decryptedValue) {
-                $personalDataObject->setData($decryptedValue);
-            }
-
-            // Store the original decoded PersonalData object to be used during onFlush event.
-            $this->decodedRegistry[spl_object_id($entity)][$entityField] = $personalDataObject;
-
-            // Set this as the original entity property.
-            $unitOfWork->setOriginalEntityProperty(spl_object_id($entity), $entityField, $personalDataObject);
-
-            // Update the PersonalData object fields with the latest annotation personal_data options.
-            // We will compare the object during flush against the original.
-
-            foreach ($personalDataOptions as $annotationOption => $annotationValue) {
-                $this->valueExtractor->setValue($personalDataObject, $annotationOption, $annotationValue);
-            }
-        }
-    }
-
-    private function getPersonalDataObject(string $fieldName, object $entity): ?PersonalData
-    {
-        $cachedDataObject = null;
-
-        // If the personal data object was already loaded and cached then get it.
-        if (isset($this->decodedRegistry[spl_object_id($entity)][$fieldName])) {
-            // Get the onLoad PersonalData object that was updated at onLoadEvent.
-            $cachedDataObject = $this->decodedRegistry[spl_object_id($entity)][$fieldName];
-        }
-
-        $value =  $this->valueExtractor->extractValue($entity, $fieldName);
-
-        if (null === $value) {
-            return null;
-        }
-
-        if ($cachedDataObject instanceof PersonalData) {
-            $cachedDataObject->setData($value);
-
-            return $cachedDataObject;
-        }
-
-        // If the property is not currently a PersonalData object, but should be, then create one using the value as data.
-        if ($value instanceof PersonalData) {
-            return $value;
-        }
-
-        // Otherwise return a new PersonalData Object.
-        return (new PersonalData())
-            ->setData($value)
-            ->setCreatedOn(new \DateTime('now'))
-        ;
-    }
-
-    private function cacheDecodedValue(string $oid, string $fieldName, ?string $originalValue, ?string $decodedValue)
-    {
-        if (!array_key_exists($oid, $this->decodedValues)) {
-            $this->decodedValues[$oid] = [];
-        }
-
-        if (!array_key_exists($fieldName, $this->decodedValues[$oid])) {
-            $this->decodedValues[$oid][$fieldName] = [];
-        }
-
-        $this->decodedValues[$oid][$fieldName]['original'] = $originalValue;
-        $this->decodedValues[$oid][$fieldName]['decrypted'] = $decodedValue;
-    }
-
-    private function getPersonalDataFields(EntityManagerInterface $em, object $entity): array
-    {
-        $className = ClassUtils::getClass($entity);
-
-        if (isset($this->personalDataFieldCache[$className])) {
-            return $this->personalDataFieldCache[$className];
-        }
-
-        $meta = $em->getClassMetadata($className);
-
-        $personalDataFields = [];
-
-        // Step through each of the entity properties
-        foreach ($meta->fieldMappings as $fieldName => $fieldMapping) {
-            if (PersonalDataType::NAME === $fieldMapping['type']) {
-                $personalDataFields[$fieldName] = $fieldMapping['options'];
-            }
-        }
-
-        $this->personalDataFieldCache[$className] = $personalDataFields;
-
-        return $personalDataFields;
-    }
-
-    public function updateFromAnnotations(string $entityClassName, string $field, PersonalData $personalData): bool
-    {
-        $refProperty = $this->personalDataFieldCache[$entityClassName][$field];
-
-        // Get the latest set of annotations from the entity property.
-        $annotation = $this->annReader->getPropertyAnnotation($refProperty, Column::class);
-
-        // Get the personal_data options from the annotation.
-        $options = $annotation->options;
-
-        $hasAnnotationChange = false;
-
-        // Get a reflection of the PersonalData object entity.
-        $personalDataReflectionObject = new \ReflectionObject($personalData);
-
-        // For each option in the personal_data annotation, attempt to set the property in the PersonalData object.
-        foreach ($options as $optionName => $annotationValue) {
-            // If the annotation option doesn't exist in the personal data object properties then throw an error.
-            if (false === $personalDataReflectionObject->hasProperty($optionName)) {
-                throw new GdprException(sprintf('Definition of "personal_data" option %s does not have a matching property in %s', $optionName, $entityClassName));
-            }
-
-            // If the annotation option is the same as is already defined in the object properties then skip.
-            if ($annotationValue === $personalDataReflectionObject->getProperty($optionName)) {
-                continue;
-            }
-
-            // The "retainFor" value is a string in the annotations, but needs to be a \DateInterval in the object.
-            if ('retainFor' === $optionName) {
-                // Create a date interval based on the annotation P6Y for example.
-                $annotationRetainFor = (new \DateInterval($annotationValue));
-
-                // If the string is the same as the date interval
-                if (null !== $personalData->getRetainFor() && $personalData->getRetainFor() === $annotationRetainFor) {
-                    continue;
+            $value = $metadata->getFieldValue($entity, $field);
+            if ($value === null) {
+                if (array_key_exists($field, $changes)) {
+                    $writes[] = [$entity, $metadata, $field, null, null];
                 }
 
-                $annotationValue = $annotationRetainFor;
+                continue;
             }
 
-            // Update the PersonalData object with the new annotation value.
-            $personalDataReflectionObject->getProperty($optionName)->setValue($personalData, $annotationValue);
-            $hasAnnotationChange = true;
-
-            if (!array_key_exists($entityClassName, $this->annotationsFieldChanged)) {
-                $this->annotationsFieldChanged[$entityClassName] = [];
+            $previous = $loaded[$field] ?? null;
+            $data = $value;
+            if (!$data instanceof PersonalData) {
+                $data = $previous === null
+                    ? (new PersonalData())->setCreatedOn(new \DateTime())
+                    : clone $previous['data'];
+                $data->setData($value);
             }
 
-            if (!array_key_exists($optionName, $this->annotationsFieldChanged[$entityClassName])) {
-                $this->annotationsFieldChanged[$entityClassName][] = $optionName;
+            $isEncrypted = $options['isEncrypted'] ?? $data->isEncrypted ?? false;
+            $plain = $data->getData();
+            $sameValue = $previous !== null && $plain === $previous['plain'];
+            $fieldChanged = array_key_exists($field, $changes);
+            $mustEncrypt = !$this->isDisabled && $isEncrypted && $plain !== null;
+            $reuseCiphertext = $sameValue && $previous['stored'] !== $plain;
+
+            if (!$insert && !$fieldChanged && $sameValue && (!$mustEncrypt || $reuseCiphertext)) {
+                continue;
             }
+
+            if ($reuseCiphertext) {
+                $stored = $previous['stored'];
+            } else {
+                $stored = $mustEncrypt ? $this->encryptor->encrypt($plain, null) : $plain;
+            }
+
+            if ($mustEncrypt && ($stored === null || $stored === $plain)) {
+                throw new \UnexpectedValueException('The encryptor did not produce ciphertext for personal data.');
+            }
+
+            // Give ciphertext to Doctrine through the change set so managed objects stay readable if the flush fails.
+            $forDatabase = clone $data;
+            $forDatabase->setData($stored)->setIsEncrypted($isEncrypted);
+            if ($mustEncrypt && !$reuseCiphertext && $stored !== $plain) {
+                $forDatabase->setUpdatedOn(new \DateTime());
+            }
+            $changes[$field] = [array_key_exists($field, $changes) ? $changes[$field][0] : $value, $forDatabase];
+            $writes[] = [$entity, $metadata, $field, $data, $forDatabase];
+        }
+    }
+
+    /**
+     * Apply the persisted encryption flag and update time to managed objects after a successful flush.
+     *
+     * Synchronize Doctrine's original values with the plaintext objects.
+     */
+    public function postFlush(PostFlushEventArgs $args): void
+    {
+        $em = $args->getObjectManager();
+        $writes = $this->pendingWrites[$em] ?? [];
+        unset($this->pendingWrites[$em]);
+
+        foreach ($writes as [$entity, $metadata, $field, $data, $forDatabase]) {
+            $metadata->setFieldValue($entity, $field, $data);
+            $em->getUnitOfWork()->setOriginalEntityProperty(spl_object_id($entity), $field, $data);
+            $loaded = $this->loadedValues[$entity] ?? [];
+            if ($data === null) {
+                unset($loaded[$field]);
+            } else {
+                $data->setIsEncrypted($forDatabase->isEncrypted);
+                if (isset($forDatabase->updatedOn)) {
+                    $data->setUpdatedOn($forDatabase->updatedOn);
+                }
+                $loaded[$field] = ['stored' => $forDatabase->getData(), 'plain' => $data->getData(), 'data' => $data];
+            }
+            $this->loadedValues[$entity] = $loaded;
+        }
+    }
+
+    /**
+     * Decrypt loaded personal data, apply Doctrine field options, and keep the stored values for later comparison.
+     */
+    public function postLoad(LifecycleEventArgs $args): void
+    {
+        $entity = $args->getObject();
+        $em = $args->getObjectManager();
+        $metadata = $this->getMetadata($em, $entity);
+        $loaded = [];
+
+        foreach ($this->getPersonalDataFields($metadata) as $field => $options) {
+            $data = $metadata->getFieldValue($entity, $field);
+            if (!$data instanceof PersonalData) {
+                continue;
+            }
+
+            $stored = $data->getData();
+            $plain = $this->encryptor->decrypt($stored, null);
+            $data->setData($plain);
+
+            foreach ($options as $name => $value) {
+                $this->valueExtractor->setValue($data, $name, $value);
+            }
+
+            $loaded[$field] = ['stored' => $stored, 'plain' => $plain, 'data' => $data];
+            $em->getUnitOfWork()->setOriginalEntityProperty(spl_object_id($entity), $field, $data);
         }
 
-        return $hasAnnotationChange;
+        if ($loaded !== []) {
+            $this->loadedValues[$entity] = $loaded;
+        }
+    }
+
+    private function getMetadata(EntityManagerInterface $em, object $entity): ClassMetadata
+    {
+        return $em->getClassMetadata($entity instanceof Proxy ? get_parent_class($entity) : $entity::class);
+    }
+
+    /**
+     * @return array<string, array<string, mixed>> Doctrine options keyed by mapped field name, including embedded paths
+     */
+    private function getPersonalDataFields(ClassMetadata $metadata): array
+    {
+        if (!isset($this->personalDataFieldCache[$metadata->getName()])) {
+            $fields = [];
+            foreach ($metadata->fieldMappings as $field => $mapping) {
+                if ($mapping['type'] === PersonalDataType::NAME) {
+                    $fields[$field] = $mapping['options'] ?? [];
+                }
+            }
+            $this->personalDataFieldCache[$metadata->getName()] = $fields;
+        }
+
+        return $this->personalDataFieldCache[$metadata->getName()];
+    }
+
+    /**
+     * Apply mapped field options to a personal data object.
+     *
+     * Use cached Doctrine metadata when available and fall back to the column annotation.
+     *
+     * @return bool Whether the object changed
+     */
+    public function updateFromAnnotations(string $entityClassName, string $field, PersonalData $personalData): bool
+    {
+        $options = $this->personalDataFieldCache[$entityClassName][$field] ?? null;
+        if ($options === null) {
+            $column = $this->annReader?->getPropertyAnnotation(new \ReflectionProperty($entityClassName, $field), Column::class);
+            $options = $column->options ?? [];
+        }
+
+        $original = clone $personalData;
+        foreach ($options as $name => $value) {
+            $this->valueExtractor->setValue($personalData, $name, $value);
+        }
+
+        return $personalData != $original;
     }
 }

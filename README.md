@@ -278,6 +278,42 @@ $ bin/console gdpr:update -t AppBundle/Entity/BankDetails:iban
 $ bin/console gdpr:update -t AppBundle/Entity/BankDetails -t AppBundle/Entity/User:firstName
 ```
 
+### Encrypt stored personal data with `gdpr:reencrypt`
+
+Use this command to encrypt any plaintext in existing `personal_data` fields. It
+takes the encryption setting from the Doctrine mapping, falling back to the
+stored `PersonalData` setting when the mapping omits it. The command preserves
+retention settings and dates.
+
+```sh
+php bin/console gdpr:reencrypt 'App\Entity\Employee' email --dry-run
+php bin/console gdpr:reencrypt 'App\Entity\Employee' email
+```
+
+Omit the field to process the selected entity, or omit both arguments to process
+all eligible fields in the default entity manager. Use `--em` to select another
+entity manager. The default repair mode skips existing ciphertext and can be
+run repeatedly.
+
+For key rotation, take a backup and pause application writes while rotating and
+switching the configured key. Use a restricted local file containing the
+base64-encoded key. Keep the encryption method and associated data unchanged.
+
+```sh
+php bin/console gdpr:reencrypt --new-key-file=/path/to/new.key --dry-run
+php bin/console gdpr:reencrypt --new-key-file=/path/to/new.key
+```
+
+With `--new-key-file`, leave the previous key configured until the command
+succeeds. If the new key is already configured, use `--previous-key-file`
+instead. Rotation processes existing ciphertext even if a field's encryption
+setting has since been disabled. A failed run rolls back the selected changes.
+AES-GCM rotation can recognize values already encrypted with the destination key. For legacy AES-CBC,
+ensure all selected ciphertext uses the previous key and run a successful
+rotation only once. AES-CBC cannot authenticate the previous key or reliably
+distinguish an encrypted empty value from a decryption failure, so the command
+rolls back if it encounters an empty result.
+
 
 ## Step 5: Use in forms
 

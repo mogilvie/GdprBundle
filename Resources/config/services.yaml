@@ -14,22 +14,30 @@ services:
         resource: '../../*'
         # you can exclude directories or files
         # but if a service is unused, it's removed anyway
-        exclude: '../../{Entity,Repository}'
+        exclude: '../../{Entity,Repository,tests,vendor}'
 
     SpecShaper\GdprBundle\Controller\:
         resource: '../../Controller'
         public: true
         tags: ['controller.service_arguments']
 
-    # Subscriber Interface, default is DoctrineEncryptSubscriber but it can be overriden in the app config
     SpecShaper\GdprBundle\Subscribers\GdprSubscriber:
         arguments:
             $isDisabled: '%spec_shaper_encrypt.is_disabled%'
         tags:
-            - { name: doctrine.event_subscriber, connection: default }
+            - { name: doctrine.event_listener, event: postLoad }
+            - { name: doctrine.event_listener, event: onFlush }
+            - { name: doctrine.event_listener, event: postFlush }
 
     SpecShaper\GdprBundle\Command\UpdateDataCommand:
         arguments:
             $encryptionDisabled: '%spec_shaper_encrypt.is_disabled%'
         tags:
             - { name: 'console.command', command: 'gdpr:update' }
+
+    SpecShaper\GdprBundle\Command\ReencryptDataCommand:
+        arguments:
+            $encryptionDisabled: '%spec_shaper_encrypt.is_disabled%'
+            $defaultAssociatedData: '%spec_shaper_encrypt.default_associated_data%'
+        tags:
+            - { name: console.command, command: 'gdpr:reencrypt' }
