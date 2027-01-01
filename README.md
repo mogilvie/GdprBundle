@@ -4,7 +4,7 @@ A bundle to aid with the General Data Protection Regulation requirements.
 
 Features include:
 
-- Written for Symfony version 3|4|5|6, current master and v3.0 is Symfony 6
+- Version 4 supports Symfony 6.4 and 7.4 and requires PHP 8.2 or later.
 - Provides annotation for adding to entity parameter doc blocks - this method is being deprecated.
 - Uses a PersonalData object and data transformers.
 - Records values for Data Protection Impact Assessments of entity parameters.
@@ -12,8 +12,12 @@ Features include:
 
 ## Version History
 
+### Version 4
+
+Adds Symfony 7 support and requires `specshaper/encrypt-bundle` 5.x. EncryptBundle 5.x requires DoctrineBundle `^2.12 || ^3.0`. DoctrineBundle 2.12 and later 2.x releases require DBAL `^3.7 || ^4.0`. DoctrineBundle 3.x requires DBAL `^4.0`.
+
 ### Version 3
-Updated for Symfny 5.4|6 and PHP8
+Updated for Symfony 5.4|6 and PHP8
 ### Version 2 
 Version 2 uses a PersonalData entity to store the GDPR parameters associated with the personal data parameter.
 
@@ -45,19 +49,9 @@ Version 1 Features:
 - [x] Generate a summary report of all entity parameters and GDPR annotations.
 
 
-**Warning**
-- This bundle has not been unit tested.
-
-## Documentation
-
-The source of the documentation is stored in the `Resources/doc/` folder
-in this bundle.
-
 ## License
 
-This bundle is under the MIT license. See the complete license in the bundle:
-
-    Resources/meta/LICENSE
+This bundle is under the [MIT license](LICENSE).
 
 ## About
 
@@ -66,7 +60,7 @@ to encode users private data.
 
 ## Reporting an issue or a feature request
 
-Issues and feature requests are tracked in the [Github issue tracker](https://github.com/mogilvie/HelpBundle/issues).
+Issues and feature requests are tracked in the [GitHub issue tracker](https://github.com/mogilvie/GdprBundle/issues).
 
 When reporting a bug, it may be a good idea to reproduce it in a basic project
 built using the [Symfony Standard Edition](https://github.com/symfony/symfony-standard)
@@ -78,83 +72,62 @@ and following some steps.
 ## Step 1: Download the bundle
 
 Open a command console, enter your project directory and execute the
-following command to download the latest version of this bundle:
+following command to install version 4 of this bundle.
 
-```
-$ composer require specshaper/gdpr-bundle dev-master
+```bash
+composer require 'specshaper/gdpr-bundle:^4.0'
 ```
 
 This command requires you to have Composer installed globally, as explained
 in the [installation chapter](https://getcomposer.org/doc/00-intro.md)
 of the Composer documentation.
 
+### Upgrading from Doctrine DBAL 2.13
+
+If your project's `composer.json` requires `"doctrine/dbal": "^2.13"`, update that constraint when installing GDPR Bundle 4. For a project using DoctrineBundle 2.x, run the following command from your project directory.
+
+```bash
+composer require 'specshaper/gdpr-bundle:^4.0' 'doctrine/dbal:^3.7' --with-all-dependencies
+```
+
+`--with-all-dependencies` (`-W`) lets Composer update related locked packages within the constraints in `composer.json`. The explicit `doctrine/dbal` requirement in the command replaces the incompatible `^2.13` constraint.
+
 ## Step 2: Enable the bundle
 
-Then, enable the bundle by adding it to the list of registered bundles
-in the `app/AppKernel.php` file of your project:
+Register both bundles in `config/bundles.php` if they are missing.
 
 ```php
 <?php
-// app/AppKernel.php
-
-// ...
-class AppKernel extends Kernel
-{
-    public function registerBundles()
-    {
-        $bundles = array(
-            // ...
-            new SpecShaper\GdprBundle\SpecShaperGdprBundle(),
-            new SpecShaper\EncryptBundle\SpecShaperEncryptBundle(),
-        );
-        // ...
-    }
+return [
     // ...
-}
+    SpecShaper\GdprBundle\SpecShaperGdprBundle::class => ['all' => true],
+    SpecShaper\EncryptBundle\SpecShaperEncryptBundle::class => ['all' => true],
+];
 ```
 
-## Step 2: Configure the bundle
+### Configure the bundle
 
-Add an empty value for `encrypt_key` to your parameters file.
+Configure EncryptBundle to read the key from your environment.
 
 ```yaml
-# app/config/parameters.yaml
+# config/packages/spec_shaper_encrypt.yaml
 
-    # ...
-    encrypt_key: ~
+spec_shaper_encrypt:
+    encrypt_key: '%env(SPEC_SHAPER_ENCRYPT_KEY)%'
+    is_disabled: false
 ```
 
-Geneate a 256 bit 32 character key using the command tool in the Encrypt bundle
+On a fresh install, generate a base64-encoded 256-bit key and set `SPEC_SHAPER_ENCRYPT_KEY` to that value. When upgrading an installation with existing encrypted data, use its current key.
 
-```
-$ bin/console encrypt:genkey
-```
-
-Now, replace your encryption key.
-
-```yaml
-# app/config/parameters.yaml
-
-    # ...
-    encrypt_key: <your_key_here>
-    
+```bash
+php bin/console encrypt:genkey
 ```
 
-Configure the EncryptBundle.
-
-```yaml
-# app/config/config.yaml
-
-    # ...
-    spec_shaper_encrypt:
-        is_disabled: false
-
-```   
-You can disable encryption of the database by setting deleting is_disabled or setting it true.
+Set `is_disabled: true` to disable encryption of new values.
 
 Configure the routing to access the reports in dev environment only:  
 ```yaml
-# app/config/routes/dev/spec_shaper_gdpr.yaml
+# config/routes/dev/spec_shaper_gdpr.yaml
 
    # ...
     spec_shaper_gdpr_reporting_coverage:
@@ -166,16 +139,16 @@ Configure the routing to access the reports in dev environment only:
 
 You should make sure that the /gdpr path is behind a firewall in your security settings.
 ```yml
-# app/config/security.yaml
+# config/packages/security.yaml
     security:
-        acces_control:
+        access_control:
             # ...
-            - { path: ^/gdpr/, role: [ROLE_SUPER_ADMIN] }
+            - { path: ^/gdpr/, roles: [ROLE_SUPER_ADMIN] }
 ```
 
 Add the personal_data doctrine type to doctrine
 ```yaml
-# app/config/config.yaml
+# config/packages/doctrine.yaml
     doctrine:
         dbal:
             types:
@@ -183,9 +156,9 @@ Add the personal_data doctrine type to doctrine
 ```
 
 ## Step 3: Create the entities if using the new personal_data type.
-User the personal_data column type, and pass the options.
+Use the `personal_data` column type and pass the options.
 
-Using Attributes and to be deprecated:
+Using legacy annotations:
 
 ```php
 <?php
@@ -224,11 +197,11 @@ Using Attributes and to be deprecated:
    
 ```
 
-Using Annotations going forward under Php 8
+Using PHP attributes:
 
 ```php
 
-    #[GdprAssert\PersonalData(new IreAssert\ValidPPS(groups: ['revenue'])]
+    #[GdprAssert\PersonalData(new IreAssert\ValidPPS(groups: ['revenue']))]
     #[ORM\Column(type: 'personal_data', nullable: true, options: [
         'format' => 'STRING',
         'isSensitive' => false,
@@ -261,7 +234,7 @@ The PersonalData field can be validated from within the entity by wrapping regul
 
 ## Step 4: Converting your database.
 
-Use the command below to update your database.
+Use the command below to update your database. `gdpr:update` uses Doctrine DBAL 3 schema APIs and requires DBAL 3.x.
 
 ```
 $bin/console gdpr:update
@@ -379,7 +352,7 @@ values.
 In this case, use the twig_filter to decrypt your value when rendering.
 
 ```
-{{ employee.bankAccount.iban.data | personal_data }}
+{{ employee.bankAccount.iban | personal_data }}
 ```
 Todo: Use the twig_filter for personal_data to pass rendering options:
 ```

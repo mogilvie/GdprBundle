@@ -10,6 +10,9 @@ services:
         # if you need to do this, you can override this setting on individual services
         public: false
 
+    Doctrine\Common\Annotations\AnnotationReader: ~
+    Doctrine\Common\Annotations\Reader: '@Doctrine\Common\Annotations\AnnotationReader'
+
     SpecShaper\GdprBundle\:
         resource: '../../*'
         # you can exclude directories or files
