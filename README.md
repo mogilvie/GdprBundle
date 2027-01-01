@@ -309,7 +309,7 @@ use SpecShaper\GdprBundle\Form\Type\PersonalDataType;
         ;
 ```
 
-In most cases you validate the entered value in the enitity using the PersonalData constraint to wrap other constraints. This is because the submitted data has been through the data transformer.
+In most cases you validate the entered value in the entity using the PersonalData constraint to wrap other constraints. This is because the submitted data has been through the data transformer.
 
 If you are validating in the form then you do not need to use the PersonalData constraint. Just use your constraints as normal.
 
