@@ -29,7 +29,7 @@
         "twig/twig": "^3.0",
         "symfony/orm-pack": "*",
         "specshaper/encrypt-bundle": "^5.0",
-        "roromix/spreadsheetbundle": "^1.0"
+        "roromix/spreadsheetbundle": "^1.0 || ^3.0"
     },
     "autoload": {
         "psr-4": {
