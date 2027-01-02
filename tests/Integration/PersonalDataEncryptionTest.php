@@ -179,12 +179,19 @@ final class PersonalDataEncryptionTest extends TestCase
         $ciphertext = $this->insertData($storedCiphertext);
         $plaintext = $this->insertData(self::EMAIL);
         $empty = $this->insertData(null);
+        $unencrypted = (new PersonalData())->setData(self::EMAIL);
+        $this->em->getConnection()->update('gdpr_fixture', [
+            'public_name' => serialize($unencrypted),
+        ], ['id' => $plaintext]);
         $command = $this->command($encryptor);
         $arguments = ['entity' => EncryptionFixture::class, 'field' => 'email'];
 
         self::assertSame(0, $command->execute($arguments + ['--dry-run' => true]), $command->getDisplay());
         self::assertStringContainsString('Would encrypt 1 value', $command->getDisplay());
+        self::assertStringContainsString('Would repair 1 encryption flag', $command->getDisplay());
         self::assertSame(self::EMAIL, $this->readData($plaintext)->getData());
+        self::assertFalse($this->readData($plaintext)->isEncrypted());
+        self::assertFalse($this->readData($ciphertext)->isEncrypted());
 
         self::assertSame(0, $command->execute($arguments), $command->getDisplay());
         $repaired = $this->readData($plaintext);
@@ -194,11 +201,15 @@ final class PersonalDataEncryptionTest extends TestCase
         self::assertSame('2001-01-01', $repaired->getCreatedOn()->format('Y-m-d'));
         self::assertSame('2002-01-01', $repaired->getUpdatedOn()->format('Y-m-d'));
         self::assertSame($storedCiphertext, $this->readData($ciphertext)->getData());
+        self::assertTrue($this->readData($ciphertext)->isEncrypted());
         self::assertNull($this->readData($empty)->getData());
 
-        self::assertSame(0, $command->execute($arguments), $command->getDisplay());
+        self::assertSame(0, $command->execute([]), $command->getDisplay());
         self::assertStringContainsString('Encrypted 0 value', $command->getDisplay());
+        self::assertStringNotContainsString('Repaired', $command->getDisplay());
         self::assertSame($repaired->getData(), $this->readData($plaintext)->getData());
+        self::assertSame(self::EMAIL, $this->readData($plaintext, 'public_name')->getData());
+        self::assertFalse($this->readData($plaintext, 'public_name')->isEncrypted());
     }
 
     public function testRepairContinuesPastTheFirstBatch(): void
@@ -268,11 +279,13 @@ final class PersonalDataEncryptionTest extends TestCase
             self::assertSame(1, $command->execute(['--new-key-file' => $keyFile]), $command->getDisplay());
             self::assertSame($ciphertext, $this->readData($old)->getData());
             self::assertSame($alreadyRotated, $this->readData($new)->getData());
+            self::assertFalse($this->readData($new)->isEncrypted());
 
             $this->em->getConnection()->delete('gdpr_fixture', ['id' => $invalid]);
             self::assertSame(0, $command->execute(['--new-key-file' => $keyFile]), $command->getDisplay());
             self::assertSame(self::EMAIL, $next->decrypt($this->readData($old)->getData(), ''));
             self::assertSame($alreadyRotated, $this->readData($new)->getData());
+            self::assertTrue($this->readData($new)->isEncrypted());
             self::assertSame(0, $command->execute(['--new-key-file' => $keyFile]), $command->getDisplay());
             self::assertStringContainsString('Encrypted 0 value', $command->getDisplay());
         } finally {

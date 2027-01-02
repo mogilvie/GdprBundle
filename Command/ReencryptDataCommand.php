@@ -90,6 +90,7 @@ final class ReencryptDataCommand extends Command
         $connection = $em->getConnection();
         $dryRun = $input->getOption('dry-run');
         $changed = 0;
+        $flagsRepaired = 0;
         $targetLabel = 'the transaction';
         $previousIsolation = null;
 
@@ -100,10 +101,16 @@ final class ReencryptDataCommand extends Command
                 $connection->setTransactionIsolation(TransactionIsolationLevel::SERIALIZABLE);
             }
 
-            $connection->transactional(function () use ($connection, $targets, $source, $destination, $dryRun, &$targetLabel, &$changed): void {
+            $connection->transactional(function () use (
+                $connection, $targets, $source, $destination, $dryRun, &$targetLabel, &$changed, &$flagsRepaired
+            ): void {
                 foreach ($targets as [$metadata, $field, $discriminators]) {
                     $targetLabel = $metadata->getName().'::'.$field;
-                    $changed += $this->processField($connection, $metadata, $field, $discriminators, $source, $destination, $dryRun);
+                    [$fieldChanged, $fieldFlagsRepaired] = $this->processField(
+                        $connection, $metadata, $field, $discriminators, $source, $destination, $dryRun
+                    );
+                    $changed += $fieldChanged;
+                    $flagsRepaired += $fieldFlagsRepaired;
                 }
             });
         } catch (\Throwable) {
@@ -120,6 +127,9 @@ final class ReencryptDataCommand extends Command
         }
 
         $output->writeln(sprintf($dryRun ? 'Would encrypt %d value(s).' : 'Encrypted %d value(s).', $changed));
+        if ($flagsRepaired > 0) {
+            $output->writeln(sprintf($dryRun ? 'Would repair %d encryption flag(s).' : 'Repaired %d encryption flag(s).', $flagsRepaired));
+        }
 
         return self::SUCCESS;
     }
@@ -226,7 +236,7 @@ final class ReencryptDataCommand extends Command
      *
      * @param list<int|string> $discriminators Discriminator values for the selected class and its subclasses
      *
-     * @return int Number of values changed, or number that would change during a dry run
+     * @return array{int, int} Number of values encrypted and number of flags repaired, including dry runs
      */
     private function processField(
         Connection $connection,
@@ -236,7 +246,7 @@ final class ReencryptDataCommand extends Command
         EncryptorInterface $source,
         EncryptorInterface $destination,
         bool $dryRun
-    ): int {
+    ): array {
         $platform = $connection->getDatabasePlatform();
         $table = $platform->quoteSingleIdentifier($metadata->getTableName());
         if ($metadata->getSchemaName() !== null) {
@@ -259,6 +269,7 @@ final class ReencryptDataCommand extends Command
         $mappingPolicy = $metadata->getFieldMapping($field)['options']['isEncrypted'] ?? null;
         $lastKey = [];
         $changed = 0;
+        $flagsRepaired = 0;
 
         do {
             [$afterLastKey, $keyParameters] = $this->afterKey($keys, $lastKey);
@@ -277,13 +288,26 @@ final class ReencryptDataCommand extends Command
                     throw new \UnexpectedValueException('Invalid stored PersonalData object.');
                 }
 
-                $requiresEncryption = $mappingPolicy ?? $data->isEncrypted ?? false;
-                $plain = $this->plaintextToEncrypt($data->getData(), $requiresEncryption, $source, $destination);
+                $storedFlag = $data->isEncrypted ?? false;
+                $value = $data->getData();
+                $plain = $this->plaintextToEncrypt($value, $mappingPolicy ?? $storedFlag, $source, $destination);
                 if ($plain === null) {
-                    continue;
+                    if ($mappingPolicy !== true || $storedFlag || $value === null
+                        || $value === self::ENCRYPTED_SUFFIX || !str_ends_with($value, self::ENCRYPTED_SUFFIX)
+                    ) {
+                        continue;
+                    }
+
+                    // Rotation already checked ciphertext that uses the destination key.
+                    if ($source === $destination) {
+                        $this->decryptValue($source, $value);
+                    }
+                    ++$flagsRepaired;
+                } else {
+                    $data->setData($this->encryptValue($destination, $plain));
+                    ++$changed;
                 }
 
-                $data->setData($this->encryptValue($destination, $plain));
                 if ($mappingPolicy !== null) {
                     $data->setIsEncrypted($mappingPolicy);
                 }
@@ -293,11 +317,10 @@ final class ReencryptDataCommand extends Command
                 ) !== 1) {
                     throw new \RuntimeException('The stored value changed during the command.');
                 }
-                ++$changed;
             }
         } while (count($rows) === self::BATCH_SIZE);
 
-        return $changed;
+        return [$changed, $flagsRepaired];
     }
 
     /**
@@ -359,9 +382,14 @@ final class ReencryptDataCommand extends Command
             }
         }
 
-        $plain = $source->decrypt($stored, $this->defaultAssociatedData);
+        return $this->decryptValue($source, $stored);
+    }
+
+    private function decryptValue(EncryptorInterface $encryptor, string $stored): string
+    {
+        $plain = $encryptor->decrypt($stored, $this->defaultAssociatedData);
         // The legacy AES-CBC encryptor can return an empty string on both successful and failed decryption.
-        if ($plain === null || $plain === $stored || ($plain === '' && $source instanceof AesCbcEncryptor)) {
+        if ($plain === null || $plain === $stored || ($plain === '' && $encryptor instanceof AesCbcEncryptor)) {
             throw new \UnexpectedValueException('The source encryptor could not verify a plaintext value.');
         }
 
